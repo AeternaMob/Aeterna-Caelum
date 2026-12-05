@@ -1,0 +1,231 @@
+name: Build Aeterna Caelum OEX APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ENGINE_VERSION: "0.3"
+  VERSION_CODE: "3"
+
+jobs:
+  build-oex-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run host sanity tests (perft & bench)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -pthread aeterna_caelum.cpp -o ./aeterna_test
+          PERFT_OUT=$(printf "perft 5\nquit\n" | ./aeterna_test)
+          echo "$PERFT_OUT"
+          echo "$PERFT_OUT" | grep -q "perft 5: 4865609 nodes"
+          printf "bench 8\nquit\n" | ./aeterna_test
+          rm -f ./aeterna_test
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Locate Android SDK & NDK
+        id: sdk
+        run: |
+          SDK_PATH="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          if [ -z "$NDK_PATH" ]; then
+            NDK_PATH=$(ls -d "$SDK_PATH/ndk/"* | sort -V | tail -n 1)
+          fi
+          BUILD_TOOLS=$(ls -d "$SDK_PATH/build-tools/"* | sort -V | tail -n 1)
+          PLATFORM=$(ls -d "$SDK_PATH/platforms/android-"* | sort -V | tail -n 1)
+          echo "ndk=$NDK_PATH" >> "$GITHUB_OUTPUT"
+          echo "build_tools=$BUILD_TOOLS" >> "$GITHUB_OUTPUT"
+          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
+          echo "NDK: $NDK_PATH"
+          echo "Build-Tools: $BUILD_TOOLS"
+          echo "Platform: $PLATFORM"
+
+      - name: Compile native UCI engine (arm64-v8a & armeabi-v7a)
+        run: |
+          TOOLCHAIN="${{ steps.sdk.outputs.ndk }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p apk_build/lib/arm64-v8a apk_build/lib/armeabi-v7a
+
+          "$TOOLCHAIN/aarch64-linux-android24-clang++" \
+            -std=c++17 -O3 -flto -fPIE -pie -static-libstdc++ \
+            -Wl,-z,max-page-size=16384 -Wall -Wextra \
+            aeterna_caelum.cpp -o apk_build/lib/arm64-v8a/libaeterna_caelum.so
+          "$TOOLCHAIN/llvm-strip" apk_build/lib/arm64-v8a/libaeterna_caelum.so
+
+          "$TOOLCHAIN/armv7a-linux-androideabi24-clang++" \
+            -std=c++17 -O3 -flto -fPIE -pie -static-libstdc++ -Wall -Wextra \
+            aeterna_caelum.cpp -o apk_build/lib/armeabi-v7a/libaeterna_caelum.so
+          "$TOOLCHAIN/llvm-strip" apk_build/lib/armeabi-v7a/libaeterna_caelum.so
+
+      - name: Fetch Open Exchange (OEX) Provider & generate Android wrapper
+        run: |
+          git clone --depth 1 https://github.com/gkalab/chessenginesupport-androidlib.git oex_lib
+          mkdir -p apk_build/java/com/kalab/chess/enginesupport \
+                   apk_build/java/com/aeterna/caelum \
+                   apk_build/res/xml
+
+          PROVIDER_SRC=$(find oex_lib -name "ChessEngineProvider.java" | head -n 1)
+          if [ -z "$PROVIDER_SRC" ]; then
+            echo "ERROR: ChessEngineProvider.java not found in oex_lib"
+            find oex_lib -maxdepth 4
+            exit 1
+          fi
+          echo "Found provider: $PROVIDER_SRC"
+          cp "$PROVIDER_SRC" apk_build/java/com/kalab/chess/enginesupport/
+
+          cat << 'EOF' > apk_build/java/com/aeterna/caelum/EngineProvider.java
+          package com.aeterna.caelum;
+
+          import com.kalab.chess.enginesupport.ChessEngineProvider;
+
+          public class EngineProvider extends ChessEngineProvider {
+          }
+          EOF
+
+          cat << EOF > apk_build/java/com/aeterna/caelum/MainActivity.java
+          package com.aeterna.caelum;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  TextView tv = new TextView(this);
+                  tv.setPadding(48, 96, 48, 48);
+                  tv.setTextSize(18f);
+                  tv.setText("Aeterna Caelum ${ENGINE_VERSION} (OEX Chess Engine)\n\n"
+                          + "Engine installed! Open Chessis, DroidFish, or another "
+                          + "OEX-compatible chess app and import Aeterna Caelum.");
+                  setContentView(tv);
+              }
+          }
+          EOF
+
+          cat << EOF > apk_build/res/xml/enginelist.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <enginelist>
+              <engine
+                  name="Aeterna Caelum ${ENGINE_VERSION}"
+                  filename="libaeterna_caelum.so"
+                  target="arm64-v8a|armeabi-v7a" />
+          </enginelist>
+          EOF
+
+          cat << EOF > apk_build/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.aeterna.caelum"
+              android:versionCode="${VERSION_CODE}"
+              android:versionName="${ENGINE_VERSION}">
+
+              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+
+              <application
+                  android:label="Aeterna Caelum"
+                  android:extractNativeLibs="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="intent.chess.provider.ENGINE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="chess.provider.engine.authority"
+                          android:value="com.aeterna.caelum.EngineProvider" />
+                  </activity>
+
+                  <provider
+                      android:name=".EngineProvider"
+                      android:authorities="com.aeterna.caelum.EngineProvider"
+                      android:exported="true" />
+              </application>
+          </manifest>
+          EOF
+
+      - name: Build, align, and sign OEX APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: |
+          BT="${{ steps.sdk.outputs.build_tools }}"
+          ANDROID_JAR="${{ steps.sdk.outputs.platform }}/android.jar"
+          mkdir -p apk_build/classes apk_build/dex dist
+
+          "$BT/aapt2" compile --dir apk_build/res -o apk_build/res.zip
+          "$BT/aapt2" link \
+            -I "$ANDROID_JAR" \
+            --manifest apk_build/AndroidManifest.xml \
+            -o apk_build/unsigned.apk \
+            apk_build/res.zip \
+            --auto-add-overlay
+
+          javac --release 8 -cp "$ANDROID_JAR" -d apk_build/classes \
+            apk_build/java/com/kalab/chess/enginesupport/ChessEngineProvider.java \
+            apk_build/java/com/aeterna/caelum/EngineProvider.java \
+            apk_build/java/com/aeterna/caelum/MainActivity.java
+
+          "$BT/d8" --min-api 24 --lib "$ANDROID_JAR" --output apk_build/dex $(find apk_build/classes -name "*.class")
+
+          (cd apk_build/dex && zip -q ../unsigned.apk classes.dex)
+          (cd apk_build && zip -q -0 -r unsigned.apk lib/)
+
+          if "$BT/zipalign" -f -P 16 4 apk_build/unsigned.apk apk_build/aligned.apk 2>/dev/null; then
+            echo "Aligned APK with 16 KB page alignment"
+          else
+            "$BT/zipalign" -f -p 4 apk_build/unsigned.apk apk_build/aligned.apk
+          fi
+          
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Using persistent release keystore from GitHub Secrets"
+            echo "$KEYSTORE_BASE64" | base64 -d > apk_build/aeterna.keystore
+            KS_PASS="${KEYSTORE_PASS}"
+            K_ALIAS="${KEY_ALIAS:-aeterna}"
+            K_PASS="${KEY_PASS:-$KS_PASS}"
+          else
+            echo "WARNING: KEYSTORE_BASE64 secret not set; generating ephemeral signing key"
+            keytool -genkeypair -v \
+              -keystore apk_build/aeterna.keystore \
+              -alias aeterna \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Aeterna Caelum, O=Aeterna, C=RU"
+            KS_PASS="android"
+            K_ALIAS="aeterna"
+            K_PASS="android"
+          fi
+
+          APK_OUT="dist/AeternaCaelum-${ENGINE_VERSION}-oex.apk"
+          "$BT/apksigner" sign \
+            --ks apk_build/aeterna.keystore \
+            --ks-key-alias "$K_ALIAS" \
+            --ks-pass "pass:${KS_PASS}" \
+            --key-pass "pass:${K_PASS}" \
+            --out "$APK_OUT" \
+            apk_build/aligned.apk
+
+          "$BT/apksigner" verify "$APK_OUT"
+          ls -lh "$APK_OUT"
+
+      - name: Upload OEX APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AeternaCaelum-${{ env.ENGINE_VERSION }}-oex-apk
+          path: dist/AeternaCaelum-${{ env.ENGINE_VERSION }}-oex.apk
